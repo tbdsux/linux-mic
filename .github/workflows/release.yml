@@ -1,0 +1,75 @@
+name: Release
+
+# Push a tag matching mygo.json's version to publish a release:
+#   git tag v0.1.0 && git push origin v0.1.0
+# A tag with a hyphen (v0.2.0-beta.1) publishes a prerelease.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # creating the release and uploading to it
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check the tag matches mygo.json's version
+        run: |
+          want="v$(jq -r .version mygo.json)"
+          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match mygo.json's version ($want). Bump \"version\" in mygo.json first."
+            exit 1
+          fi
+
+      - name: Test
+        run: |
+          go vet ./...
+          go tool mygo vet .
+          go test ./...
+
+      - name: Build the packages
+        run: go tool mygo build -platform linux/amd64,linux/arm64
+
+      - name: Collect the release files
+        run: |
+          mkdir dist
+          cp build/linux-amd64/*.deb build/linux-amd64/*.rpm build/linux-amd64/*.tar.gz dist/
+          cp build/linux-arm64/*.deb build/linux-arm64/*.rpm build/linux-arm64/*.tar.gz dist/
+          # The install script picks the archive of the machine's architecture.
+          cp build/linux-amd64/install.sh dist/
+          (cd dist && sha256sum * > SHA256SUMS)
+          ls -la dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
+          notes="$RUNNER_TEMP/notes.md"
+          cat > "$notes" <<'EOF'
+          ## Install
+
+          **Debian / Ubuntu:** download the `.deb` for your architecture and run `sudo apt install ./linux-mic_*_amd64.deb`
+
+          **Fedora / openSUSE:** `sudo dnf install ./linux-mic-*.x86_64.rpm`
+
+          **Any distro, no root:** download `install.sh` and the `.tar.gz` for your architecture into one folder, then run `sh install.sh`
+
+          Needs PipeWire (or PulseAudio) with `pactl`/`parec` 16 or later (`pulseaudio-utils`).
+
+          EOF
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* $flags \
+              --verify-tag --title "Linux Mic $GITHUB_REF_NAME" \
+              --notes-file "$notes" --generate-notes
+          fi
