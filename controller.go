@@ -4,16 +4,25 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/tbdsux/linux-mic/internal/meter"
 	"github.com/tbdsux/linux-mic/internal/pulse"
+	"github.com/tbdsux/linux-mic/internal/rnnoise"
+	"github.com/tbdsux/linux-mic/internal/voice"
 )
 
-// clearMicName is the virtual source that Clarity records through.
-const clearMicName = "linuxmic_clear"
+// The sources the filters make, which apps record from.
+const (
+	clearMicName = "linuxmic_clear"   // the WebRTC filter's
+	voiceName    = "linuxmic_voice"   // the built-in filter's
+	rnnoiseName  = "linuxmic_rnnoise" // RNNoise's
+	rnnoiseTitle = "Linux Mic (RNNoise)"
+)
 
 // MicOption is a microphone the user can pick.
 type MicOption struct {
@@ -23,15 +32,16 @@ type MicOption struct {
 
 // Status is what the controller last saw of the audio system.
 type Status struct {
-	Mics     []MicOption
-	Mic      string // the microphone's node name, "" when none
-	Present  bool   // the microphone is plugged in
-	Volume   int    // its volume in percent
-	Muted    bool
-	Listen   string // the source apps should record: the mic or Clear Mic
-	ClearMic bool   // Clear Mic exists
-	Drops    int    // times the microphone disconnected since the app started
-	Err      string
+	Mics      []MicOption
+	Mic       string // the microphone's node name, "" when none
+	Present   bool   // the microphone is plugged in
+	Volume    int    // its volume in percent
+	Muted     bool
+	Listen    string // the source apps should record: the mic or a filter's
+	Filtered  bool   // Listen is a filter's source
+	NoRNNoise bool   // RNNoise is chosen but its plugin isn't installed
+	Drops     int    // times the microphone disconnected since the app started
+	Err       string
 }
 
 // Controller watches the audio server and keeps it to the settings. It runs
@@ -51,7 +61,9 @@ type Controller struct {
 	pendingVolume bool // the user moved the volume: apply it once even unlocked
 
 	trigger chan struct{}
+	done    chan struct{} // closed when the enforcing loop of Start ends
 	meter   *meter.Meter
+	engine  *voice.Engine
 
 	// Owned by the enforce goroutine.
 	seen       bool
@@ -59,11 +71,14 @@ type Controller struct {
 	trackedMic string
 	drops      int
 	lastErr    string
+	rnModule   int              // the RNNoise module whose controls rnControls are
+	rnControls rnnoise.Controls // the controls it was last given
 }
 
 // NewController returns a controller keeping to the settings saved at path.
 func NewController(path string) *Controller {
 	c := &Controller{path: path, settings: loadSettings(path), trigger: make(chan struct{}, 1)}
+	c.engine = voice.New()
 	c.meter = meter.New(func(l meter.Level) {
 		if c.OnLevel != nil {
 			c.OnLevel(l)
@@ -137,8 +152,9 @@ func (c *Controller) Start(ctx context.Context) {
 			}
 		}
 	}()
+	c.done = make(chan struct{})
 	go func() {
-		defer c.meter.Stop()
+		defer close(c.done)
 		c.Trigger()
 		for {
 			select {
@@ -194,14 +210,15 @@ func clarityArgs(mic string, autoLevel bool) []string {
 		"source_name=" + clearMicName,
 		"sink_name=linuxmic_echo_ref",
 		fmt.Sprintf(`aec_args="webrtc.gain_control=%t webrtc.noise_suppression=true webrtc.high_pass_filter=true webrtc.voice_detection=true webrtc.extended_filter=false"`, autoLevel),
-		`source_properties=device.description="Clear Mic (Linux Mic)"`,
-		`sink_properties=device.description="Clear Mic echo reference (Linux Mic)"`,
+		clearProps,
+		propList("sink_properties", "device.description", "Clear Mic echo reference (Linux Mic)"),
 	}
 }
 
 func clarityMatches(arg, mic string, autoLevel bool) bool {
 	return strings.Contains(arg, "source_master="+mic+" ") &&
-		strings.Contains(arg, fmt.Sprintf("webrtc.gain_control=%t", autoLevel))
+		strings.Contains(arg, fmt.Sprintf("webrtc.gain_control=%t", autoLevel)) &&
+		strings.Contains(arg, clearProps)
 }
 
 // pickMic chooses the microphone the settings name: the same node, or a
@@ -321,8 +338,8 @@ func (c *Controller) enforce() {
 	}
 	status.Present = true
 
-	// Volume and mute.
-	agc := st.Clarity && st.AutoLevel
+	// Volume and mute. WebRTC's gain control sets the volume itself.
+	agc := st.Filter == FilterWebRTC && st.AutoLevel
 	if !agc && (st.Lock || applyVolume) && st.Volume > 0 && mic.VolumePct != st.Volume {
 		if err := pulse.SetVolume(mic.Name, st.Volume); err != nil {
 			c.log("Could not set the volume: %v", err)
@@ -341,70 +358,39 @@ func (c *Controller) enforce() {
 	}
 	status.Volume, status.Muted = mic.VolumePct, mic.Mute
 
-	// Clear Mic.
-	clearMod := -1
-	clearArg := ""
-	if mods, err := pulse.Modules(); err == nil {
-		for _, m := range mods {
-			if m.Name == "module-echo-cancel" && strings.Contains(m.Argument, "source_name="+clearMicName) {
-				clearMod, clearArg = m.Index, m.Argument+" "
-			}
-		}
-	}
-	clear := find(srcs, clearMicName)
-	switch {
-	case st.Clarity && clearMod >= 0 && !clarityMatches(clearArg, mic.Name, st.AutoLevel):
-		// Another microphone, or auto level switched: make it anew.
-		_ = pulse.UnloadModule(clearMod)
-		clearMod, clear = -1, nil
-		fallthrough
-	case st.Clarity && clearMod < 0:
-		if _, err := pulse.LoadModule("module-echo-cancel", clarityArgs(mic.Name, st.AutoLevel)...); err != nil {
-			c.log("Could not start Clear Mic: %v", err)
-		} else {
-			c.log("Clear Mic is on: noise suppression for %s", mic.Description)
-			if again, err := pulse.Sources(); err == nil {
-				clear = find(again, clearMicName)
-			}
-		}
-	case st.Clarity:
-		// The server moves Clear Mic's recording to another source while
-		// the microphone is unplugged; bring it back.
-		if outs, err := pulse.SourceOutputs(); err == nil {
-			for _, o := range outs {
-				if o.NodeName == "echo-cancel-capture" && (o.OwnerModule < 0 || o.OwnerModule == clearMod) && o.Source != mic.Index {
-					if pulse.MoveSourceOutput(o.Index, mic.Name) == nil {
-						c.log("Reattached Clear Mic to the microphone")
-					}
-				}
-			}
-		}
-	case clearMod >= 0:
-		_ = pulse.UnloadModule(clearMod)
-		clear = nil
-		c.log("Clear Mic is off")
-	}
-
+	mods, _ := pulse.Modules()
 	listen := mic.Name
-	if st.Clarity && clear != nil {
-		listen = clearMicName
-		status.ClearMic = true
-		// Discord's (Chromium's) gain control turns down the source it
-		// records, which is Clear Mic: keep it at 100%.
-		if st.Lock && (clear.VolumePct != 100 || clear.Mute) {
-			_ = pulse.SetMute(clearMicName, false)
-			if pulse.SetVolume(clearMicName, 100) == nil && clear.VolumePct != 100 {
-				c.log("Clear Mic volume drifted to %d%% — put back to 100%%", clear.VolumePct)
-			}
-		}
+	if name := c.enforceWebRTC(st, mic, srcs, mods); name != "" {
+		listen = name
+	}
+	if name := c.enforceRNNoise(st, mic, srcs, mods); name != "" {
+		listen = name
+	}
+	status.NoRNNoise = st.Filter == FilterRNNoise && listen != rnnoiseName
+	if name := c.enforceBuiltin(st, mic, srcs, mods, reconnected); name != "" {
+		listen = name
 	}
 	status.Listen = listen
+	status.Filtered = listen != mic.Name
+
+	if listen != mic.Name {
+		// Discord's (Chromium's) gain control turns down the source it
+		// records, which is the filter's: keep it at 100%.
+		if src := find(srcs, listen); src != nil && st.Lock && (src.VolumePct != 100 || src.Mute) {
+			_ = pulse.SetMute(listen, false)
+			if pulse.SetVolume(listen, 100) == nil && src.VolumePct != 100 {
+				c.log("Filtered voice volume drifted to %d%% — put back to 100%%", src.VolumePct)
+			}
+		}
+	}
 
 	if def != listen {
 		if err := pulse.SetDefaultSource(listen); err == nil {
-			c.log("Default input set to %s", map[bool]string{true: "Clear Mic", false: mic.Description}[listen == clearMicName])
+			c.log("Default input set to %s", sourceTitle(listen, mic))
 		}
 	}
+
+	c.enforceMonitor(st.Monitor, listen, mods)
 
 	c.meter.Follow(listen)
 	if reconnected {
@@ -415,3 +401,277 @@ func (c *Controller) enforce() {
 		c.OnStatus(status)
 	}
 }
+
+func sourceTitle(name string, mic *pulse.Source) string {
+	switch name {
+	case voiceName:
+		return "Linux Mic Voice"
+	case rnnoiseName:
+		return rnnoiseTitle
+	case clearMicName:
+		return "Clear Mic (WebRTC)"
+	}
+	return mic.Description
+}
+
+func findModule(mods []pulse.Module, name, marker string) *pulse.Module {
+	for i := range mods {
+		if mods[i].Name == name && strings.Contains(mods[i].Argument, marker) {
+			return &mods[i]
+		}
+	}
+	return nil
+}
+
+// enforceWebRTC keeps Clear Mic, the WebRTC filter, loaded while chosen,
+// and returns its source's name while it exists.
+func (c *Controller) enforceWebRTC(st Settings, mic *pulse.Source, srcs []pulse.Source, mods []pulse.Module) string {
+	want := st.Filter == FilterWebRTC
+	mod := findModule(mods, "module-echo-cancel", "source_name="+clearMicName)
+	switch {
+	case !want:
+		if mod != nil {
+			_ = pulse.UnloadModule(mod.Index)
+			c.log("WebRTC filter is off")
+		}
+		return ""
+	case mod != nil && !clarityMatches(mod.Argument+" ", mic.Name, st.AutoLevel):
+		// Another microphone, or auto level switched: make it anew.
+		_ = pulse.UnloadModule(mod.Index)
+		mod = nil
+	}
+	if mod == nil {
+		if _, err := pulse.LoadModule("module-echo-cancel", clarityArgs(mic.Name, st.AutoLevel)...); err != nil {
+			c.log("Could not start the WebRTC filter: %v", err)
+			return ""
+		}
+		c.log("WebRTC filter is on for %s", mic.Description)
+		return clearMicName
+	}
+	// The server moves the filter's recording to another source while the
+	// microphone is unplugged; bring it back.
+	if outs, err := pulse.SourceOutputs(); err == nil {
+		for _, o := range outs {
+			if o.NodeName == "echo-cancel-capture" && (o.OwnerModule < 0 || o.OwnerModule == mod.Index) && o.Source != mic.Index {
+				if pulse.MoveSourceOutput(o.Index, mic.Name) == nil {
+					c.log("Reattached the WebRTC filter to the microphone")
+				}
+			}
+		}
+	}
+	if find(srcs, clearMicName) == nil {
+		return ""
+	}
+	return clearMicName
+}
+
+// voiceArgs are the arguments of the pipe source that the built-in
+// filter writes the filtered voice into.
+func voiceArgs(fifo string) []string {
+	return []string{
+		"source_name=" + voiceName,
+		"file=" + fifo,
+		"format=s16le",
+		fmt.Sprintf("rate=%d", voice.Rate),
+		"channels=1",
+		voiceProps,
+	}
+}
+
+// voiceFIFO is where the pipe source makes its FIFO.
+func voiceFIFO() string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "linux-mic-voice.fifo")
+}
+
+// enforceBuiltin keeps Linux Mic's own filter running while chosen, and
+// returns its source's name while it exists. Its sound passes through this
+// app, so it only works while the app runs (see Shutdown).
+func (c *Controller) enforceBuiltin(st Settings, mic *pulse.Source, srcs []pulse.Source, mods []pulse.Module, reconnected bool) string {
+	mod := findModule(mods, "module-pipe-source", "source_name="+voiceName)
+	if st.Filter != FilterBuiltin {
+		c.engine.Stop()
+		if mod != nil {
+			_ = pulse.UnloadModule(mod.Index)
+			c.log("Linux Mic filter is off")
+		}
+		return ""
+	}
+	c.engine.SetParams(st.params())
+	fifo := voiceFIFO()
+	if mod == nil || find(srcs, voiceName) == nil || !strings.Contains(mod.Argument, voiceProps) {
+		if mod != nil {
+			_ = pulse.UnloadModule(mod.Index)
+		}
+		// A FIFO left by a crash would be reused with its old contents.
+		_ = os.Remove(fifo)
+		if _, err := pulse.LoadModule("module-pipe-source", voiceArgs(fifo)...); err != nil {
+			c.log("Could not start the Linux Mic filter: %v", err)
+			c.engine.Stop()
+			return ""
+		}
+		c.log("Linux Mic filter is on for %s", mic.Description)
+		c.engine.Stop() // write into the new FIFO
+	}
+	c.engine.Run(mic.Name, fifo)
+	if reconnected {
+		c.engine.Restart()
+	}
+	return voiceName
+}
+
+// rnnoiseArgs are the arguments of the module running the RNNoise plugin
+// on mic.
+func rnnoiseArgs(mic, plugin string, ctl rnnoise.Controls) []string {
+	return []string{
+		"source_name=" + rnnoiseName,
+		"master=" + mic,
+		"plugin=" + plugin,
+		"label=" + rnnoise.Label,
+		"channels=1",
+		fmt.Sprintf("rate=%d", voice.Rate),
+		ctl.Arg(),
+		rnnoiseProps,
+	}
+}
+
+// enforceRNNoise keeps the RNNoise plugin running on mic while chosen, as
+// NoiseTorch does: a virtual microphone made by a module inside PipeWire,
+// "Linux Mic (RNNoise)", which goes on working when this app is closed. It
+// returns the source's name while it exists.
+//
+// While the microphone is unplugged, the server moves the filter's
+// recording to another source (never to the filter's own output:
+// WirePlumber doesn't link nodes of one link group), and the virtual
+// microphone stays, so apps keep it; when the microphone is back, its
+// recording is moved back to it.
+func (c *Controller) enforceRNNoise(st Settings, mic *pulse.Source, srcs []pulse.Source, mods []pulse.Module) string {
+	mod := findModule(mods, "module-ladspa-source", "source_name="+rnnoiseName)
+	plugin := ""
+	if st.Filter == FilterRNNoise {
+		plugin = rnnoise.PluginPath()
+	}
+	if plugin == "" {
+		if mod != nil {
+			_ = pulse.UnloadModule(mod.Index)
+			c.log("RNNoise is off")
+		}
+		return ""
+	}
+	want := st.rnnoiseControls()
+	arg := ""
+	if mod != nil {
+		arg = mod.Argument + " "
+	}
+	if mod != nil && (!strings.Contains(arg, "master="+mic.Name+" ") || !strings.Contains(arg, "plugin="+plugin+" ") ||
+		!strings.Contains(arg, rnnoiseProps)) {
+		_ = pulse.UnloadModule(mod.Index) // another microphone or plugin, or an older version's
+		mod = nil
+	}
+	if mod != nil && find(srcs, rnnoiseName) == nil {
+		_ = pulse.UnloadModule(mod.Index)
+		mod = nil
+	}
+	if mod == nil {
+		idx, err := pulse.LoadModule("module-ladspa-source", rnnoiseArgs(mic.Name, plugin, want)...)
+		if err != nil {
+			c.log("Could not start RNNoise: %v", err)
+			return ""
+		}
+		c.rnModule, c.rnControls = idx, want
+		c.log("RNNoise is on for %s", mic.Description)
+		return rnnoiseName
+	}
+	if mod.Index != c.rnModule || c.rnControls != want {
+		// Change the controls without interrupting the sound.
+		if err := rnnoise.SetLive(rnnoiseName, want); err != nil {
+			c.log("Could not change RNNoise's settings (%v): restarting it", err)
+			_ = pulse.UnloadModule(mod.Index)
+			return "" // loaded again on the next check
+		}
+		c.rnModule, c.rnControls = mod.Index, want
+	}
+	// Back from a disconnect: record the microphone again.
+	if outs, err := pulse.SourceOutputs(); err == nil {
+		for _, o := range outs {
+			if o.OwnerModule == mod.Index && o.Source != mic.Index {
+				if pulse.MoveSourceOutput(o.Index, mic.Name) == nil {
+					c.log("Reattached RNNoise to the microphone")
+				}
+			}
+		}
+	}
+	return rnnoiseName
+}
+
+// Shutdown, as the app quits, takes away what works only while the app
+// runs: the built-in filter's source, which would go silent, and the
+// playback of "hear yourself". It gives the default input back to the
+// microphone if it was the built-in filter's. RNNoise and WebRTC run in
+// PipeWire, so they stay. ctx of Start must be done.
+func (c *Controller) Shutdown() {
+	if c.done != nil {
+		select {
+		case <-c.done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	c.engine.Stop()
+	c.meter.Stop()
+	mods, err := pulse.Modules()
+	if err != nil {
+		return
+	}
+	if m := findModule(mods, "module-loopback", monitorMarker); m != nil {
+		_ = pulse.UnloadModule(m.Index)
+	}
+	m := findModule(mods, "module-pipe-source", "source_name="+voiceName)
+	if m == nil {
+		return
+	}
+	def, _ := pulse.DefaultSource()
+	_ = pulse.UnloadModule(m.Index)
+	if mic := c.Settings().Mic; def == voiceName && mic != "" {
+		_ = pulse.SetDefaultSource(mic)
+	}
+	log.Print("Linux Mic filter stopped with the app; default input back to the microphone")
+}
+
+// enforceMonitor plays source to the default output while on, so the user
+// hears what apps hear.
+func (c *Controller) enforceMonitor(on bool, source string, mods []pulse.Module) {
+	mod := findModule(mods, "module-loopback", monitorMarker)
+	if mod != nil && (!on || !strings.Contains(mod.Argument, "source="+source+" ")) {
+		_ = pulse.UnloadModule(mod.Index)
+		mod = nil
+	}
+	if on && mod == nil {
+		if _, err := pulse.LoadModule("module-loopback",
+			"source="+source, "latency_msec=40", "source_dont_move=true",
+			monitorMarker); err != nil {
+			c.log("Could not play your voice back: %v", err)
+		}
+	}
+}
+
+// monitorMarker names the loopback that plays the voice back.
+var monitorMarker = propList("sink_input_properties", "media.name", "Linux Mic: hear yourself")
+
+// propList is a module argument setting one property of what the module
+// makes. The list is quoted whole: unquoted, the server cuts it at the
+// first space, and "Linux Mic Voice" shows up in apps as "Linux".
+func propList(arg, key, value string) string {
+	return fmt.Sprintf(`%s='%s="%s"'`, arg, key, value)
+}
+
+// The names apps show for the filters' microphones. Modules whose
+// arguments lack them are made anew (as an older version's, which named
+// them unquoted).
+var (
+	clearProps   = propList("source_properties", "device.description", "Clear Mic (Linux Mic)")
+	voiceProps   = propList("source_properties", "device.description", "Linux Mic Voice")
+	rnnoiseProps = propList("source_properties", "device.description", rnnoiseTitle)
+)

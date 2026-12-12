@@ -114,6 +114,9 @@ func (m *Meter) record(ctx context.Context, device string) {
 		"--stream-name=Level meter",
 		"--raw", "--format=s16le", "--rate=16000", "--channels=1",
 		"--latency-msec=50",
+		// Stop, rather than be moved to another source, when this one
+		// goes: the meter must never measure the wrong microphone.
+		"--property=node.dont-reconnect=true",
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

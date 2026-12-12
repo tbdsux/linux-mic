@@ -8,6 +8,9 @@ import (
 	"context"
 	_ "embed"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -24,6 +27,7 @@ func main() {
 	}
 	ctl := NewController(settingsPath())
 	a := newApp(ctl.Settings(), ctl.Update)
+	a.recheck = ctl.Trigger
 	a.usbFix.Set(usbFixInstalled())
 
 	mygo.App.WhenReady(func() {
@@ -82,8 +86,20 @@ func main() {
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
-		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { cancel() })
+		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+			cancel()
+			ctl.Shutdown()
+		})
 		ctl.Start(ctx)
+
+		// Quit cleanly when the session ends or the app is killed, so the
+		// built-in filter's source doesn't stay behind, silent.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		go func() {
+			<-sig
+			mygo.App.Quit()
+		}()
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

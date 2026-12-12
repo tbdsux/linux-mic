@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -43,12 +44,52 @@ func TestView(t *testing.T) {
 		t.Errorf("disconnect not shown, texts %q", tt.Texts())
 	}
 
-	// Turning Clear Mic on reaches the controller.
-	if err := tt.Click("Clear Mic"); err != nil {
+	// Choosing the built-in filter reaches the controller, and shows its
+	// settings.
+	if tt.HasText("Rumble cut") {
+		t.Error("built-in filter settings shown while off")
+	}
+	if err := tt.Click("Linux Mic"); err != nil {
 		t.Fatal(err)
 	}
-	if !got[len(got)-1].Clarity {
-		t.Errorf("Clear Mic switch not sent: %+v", got[len(got)-1])
+	if got[len(got)-1].Filter != FilterBuiltin {
+		t.Errorf("filter not sent: %+v", got[len(got)-1])
+	}
+	if !tt.HasText("Rumble cut") {
+		t.Errorf("built-in filter settings not shown, texts %q", tt.Texts())
+	}
+	// RNNoise asks to be downloaded until it is installed, then shows its
+	// settings, and its controls reach the controller.
+	a.rnReady.Set(false)
+	if err := tt.Click("RNNoise"); err != nil {
+		t.Fatal(err)
+	}
+	if got[len(got)-1].Filter != FilterRNNoise || !tt.HasText("Download RNNoise") {
+		t.Errorf("RNNoise without its plugin: %+v, texts %q", got[len(got)-1], tt.Texts())
+	}
+	a.rnReady.Set(true)
+	tt.Advance(0)
+	if !tt.HasText("Voice gate") || tt.HasText("Download RNNoise") {
+		t.Errorf("RNNoise settings not shown, texts %q", tt.Texts())
+	}
+	a.voiceGate.Set(60)
+	a.roomSound.Set(5)
+	tt.Advance(0)
+	if st := got[len(got)-1]; st.VoiceGate != 60 || st.RoomSound != 5 {
+		t.Errorf("RNNoise controls not sent: %+v", st)
+	}
+	if c := got[len(got)-1].rnnoiseControls(); c.VADThreshold != 60 || c.DryMix != 0.05 || c.RetroMS == 0 {
+		t.Errorf("RNNoise controls %+v", c)
+	}
+	if err := tt.Click("Linux Mic"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tt.Click("Hear yourself"); err != nil {
+		t.Fatal(err)
+	}
+	if !got[len(got)-1].Monitor {
+		t.Errorf("hear yourself not sent: %+v", got[len(got)-1])
 	}
 
 	// Levels show advice.
@@ -109,5 +150,52 @@ func TestClarityMatches(t *testing.T) {
 	}
 	if clarityMatches(arg, "alsa_input.other", false) {
 		t.Error("microphone change not noticed")
+	}
+}
+
+func TestSettingsMigration(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/settings.json"
+	write := func(s string) {
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 0.1 with Clear Mic on: the built-in filter, with its defaults.
+	write(`{"mic":"m","volume":200,"lock":true,"clarity":true,"autoLevel":true}`)
+	st := loadSettings(path)
+	if st.Filter != FilterBuiltin || st.NoiseReduction != 18 || !st.RumbleCut || !st.AutoLoudness || st.Volume != 200 {
+		t.Errorf("0.1 with Clear Mic: %+v", st)
+	}
+	// 0.1 with Clear Mic off keeps sound unfiltered.
+	write(`{"mic":"m","volume":100,"lock":true,"clarity":false}`)
+	if st := loadSettings(path); st.Filter != FilterOff {
+		t.Errorf("0.1 without Clear Mic: %+v", st)
+	}
+	// Monitor is never saved.
+	st.Monitor = true
+	if err := saveSettings(path, st); err != nil {
+		t.Fatal(err)
+	}
+	if loadSettings(path).Monitor {
+		t.Error("monitor came back from the file")
+	}
+	// No file: the defaults.
+	if st := loadSettings(dir + "/none.json"); st != defaultSettings() {
+		t.Errorf("defaults: %+v", st)
+	}
+}
+
+// Every name the app gives a module's device survives the server's
+// argument parsing: the property list is quoted whole.
+func TestPropListsQuoted(t *testing.T) {
+	for _, arg := range []string{clearProps, voiceProps, rnnoiseProps, monitorMarker} {
+		key, value, ok := strings.Cut(arg, "=")
+		if !ok || !strings.HasPrefix(value, "'") || !strings.HasSuffix(value, "\"'") || strings.Count(value, "'") != 2 {
+			t.Errorf("%s: property list of %s not quoted whole: %s", arg, key, value)
+		}
+	}
+	if !strings.Contains(strings.Join(voiceArgs("/f"), " "), voiceProps) {
+		t.Error("the pipe source isn't named")
 	}
 }

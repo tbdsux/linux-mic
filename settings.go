@@ -4,6 +4,17 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"github.com/tbdsux/linux-mic/internal/dsp"
+	"github.com/tbdsux/linux-mic/internal/rnnoise"
+)
+
+// Voice filters.
+const (
+	FilterOff     = "off"
+	FilterBuiltin = "builtin" // Linux Mic's own filter, package dsp
+	FilterWebRTC  = "webrtc"  // PipeWire's echo-cancel module with WebRTC
+	FilterRNNoise = "rnnoise" // the RNNoise LADSPA plugin in PipeWire, as NoiseTorch
 )
 
 // Settings are what the user chose; the controller keeps the system to them.
@@ -19,15 +30,61 @@ type Settings struct {
 	// Lock puts the volume back, unmutes the microphone and keeps it the
 	// default input whenever anything changes it.
 	Lock bool `json:"lock"`
-	// Clarity records through "Clear Mic": WebRTC noise suppression and a
-	// high-pass filter, in a virtual source.
-	Clarity bool `json:"clarity"`
+
+	// Filter is the voice filter apps record through: FilterOff,
+	// FilterBuiltin, FilterRNNoise or FilterWebRTC.
+	Filter string `json:"filter"`
+	// NoiseReduction is how far the built-in filter turns noise down, in dB.
+	NoiseReduction int `json:"noiseReduction"`
+	// RumbleCut removes sound under 100 Hz, with the built-in filter.
+	RumbleCut bool `json:"rumbleCut"`
+	// AutoLoudness levels the voice, with the built-in filter.
+	AutoLoudness bool `json:"autoLoudness"`
 	// AutoLevel lets WebRTC's gain control set the microphone's volume,
-	// with Clarity.
+	// with the WebRTC filter.
 	AutoLevel bool `json:"autoLevel"`
+	// VoiceGate is RNNoise's voice threshold in percent: it mutes what is
+	// less likely a voice. 0 is off.
+	VoiceGate int `json:"voiceGate"`
+	// RoomSound mixes this percentage of the unfiltered sound back in,
+	// with RNNoise, so the voice sounds less processed.
+	RoomSound int `json:"roomSound"`
+
+	// Monitor plays the filtered voice to the speakers, to hear yourself.
+	// It is never saved: it would greet the user with their own echo.
+	Monitor bool `json:"-"`
+
+	// Clarity is the setting of version 0.1, which meant the WebRTC filter.
+	Clarity bool `json:"clarity,omitempty"`
 }
 
-func defaultSettings() Settings { return Settings{Lock: true} }
+func defaultSettings() Settings {
+	return Settings{
+		Lock:           true,
+		Filter:         FilterBuiltin,
+		NoiseReduction: 18,
+		RumbleCut:      true,
+		AutoLoudness:   true,
+	}
+}
+
+// params are the built-in filter's settings.
+func (st Settings) params() dsp.Params {
+	p := dsp.DefaultParams()
+	p.NoiseReduction = float64(st.NoiseReduction)
+	p.RumbleCut = st.RumbleCut
+	p.AutoLoudness = st.AutoLoudness
+	return p
+}
+
+// rnnoiseControls are the RNNoise plugin's settings.
+func (st Settings) rnnoiseControls() rnnoise.Controls {
+	c := rnnoise.Controls{VADThreshold: float64(st.VoiceGate), GraceMS: 200, DryMix: float64(st.RoomSound) / 100}
+	if st.VoiceGate > 0 {
+		c.RetroMS = 20 // open the gate a little early: word starts survive
+	}
+	return c
+}
 
 func settingsPath() string {
 	dir, err := os.UserConfigDir()
@@ -44,6 +101,23 @@ func loadSettings(path string) Settings {
 		return st
 	}
 	_ = json.Unmarshal(data, &st)
+	// Settings of 0.1 had no filter field: Clear Mic on becomes the
+	// built-in filter, which replaces it as the recommended one.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) == nil {
+		if _, ok := fields["filter"]; !ok {
+			st.Filter = FilterOff
+			if st.Clarity {
+				st.Filter = FilterBuiltin
+			}
+		}
+	}
+	st.Clarity = false
+	switch st.Filter {
+	case FilterOff, FilterBuiltin, FilterWebRTC, FilterRNNoise:
+	default:
+		st.Filter = FilterBuiltin
+	}
 	return st
 }
 

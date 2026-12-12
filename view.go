@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -11,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/tbdsux/linux-mic/internal/meter"
+	"github.com/tbdsux/linux-mic/internal/rnnoise"
 )
 
 // app is the window's state, in signals.
@@ -24,11 +26,22 @@ type app struct {
 	selMic    *ui.Signal[string]
 	volume    *ui.Signal[float64]
 	lock      *ui.Signal[bool]
-	clarity   *ui.Signal[bool]
+	filter    *ui.Signal[int] // index in filterModes
+	noiseRed  *ui.Signal[float64]
+	rumble    *ui.Signal[bool]
+	autoLoud  *ui.Signal[bool]
 	autoLevel *ui.Signal[bool]
-	atLogin   *ui.Signal[bool]
-	usbFix    *ui.Signal[bool]
-	usbBusy   *ui.Signal[bool]
+	monitor   *ui.Signal[bool]
+	voiceGate *ui.Signal[float64]
+	roomSound *ui.Signal[float64]
+
+	// RNNoise's plugin.
+	rnReady    *ui.Signal[bool]
+	rnProgress *ui.Signal[string] // "" unless downloading
+	recheck    func()             // asks the controller to look again
+	atLogin    *ui.Signal[bool]
+	usbFix     *ui.Signal[bool]
+	usbBusy    *ui.Signal[bool]
 
 	// What the controller saw.
 	mics     *ui.Signal[[]string]
@@ -36,7 +49,7 @@ type app struct {
 	present  *ui.Signal[bool]
 	known    *ui.Signal[bool] // a status has arrived
 	sysVol   *ui.Signal[int]
-	clearMic *ui.Signal[bool]
+	filtered *ui.Signal[bool]
 	drops    *ui.Signal[int]
 	errText  *ui.Signal[string]
 	logLines *ui.Signal[[]logLine]
@@ -55,8 +68,17 @@ func newApp(st Settings, update func(Settings)) *app {
 		selMic:     ui.NewSignal(st.Mic),
 		volume:     ui.NewSignal(float64(st.Volume)),
 		lock:       ui.NewSignal(st.Lock),
-		clarity:    ui.NewSignal(st.Clarity),
+		filter:     ui.NewSignal(max(0, slices.Index(filterModes, st.Filter))),
+		noiseRed:   ui.NewSignal(float64(st.NoiseReduction)),
+		rumble:     ui.NewSignal(st.RumbleCut),
+		autoLoud:   ui.NewSignal(st.AutoLoudness),
 		autoLevel:  ui.NewSignal(st.AutoLevel),
+		monitor:    ui.NewSignal(false),
+		voiceGate:  ui.NewSignal(float64(st.VoiceGate)),
+		roomSound:  ui.NewSignal(float64(st.RoomSound)),
+		rnReady:    ui.NewSignal(rnnoise.PluginPath() != ""),
+		rnProgress: ui.NewSignal(""),
+		recheck:    func() {},
 		atLogin:    ui.NewSignal(false),
 		usbFix:     ui.NewSignal(false),
 		usbBusy:    ui.NewSignal(false),
@@ -65,7 +87,7 @@ func newApp(st Settings, update func(Settings)) *app {
 		present:    ui.NewSignal(false),
 		known:      ui.NewSignal(false),
 		sysVol:     ui.NewSignal(0),
-		clearMic:   ui.NewSignal(false),
+		filtered:   ui.NewSignal(false),
 		drops:      ui.NewSignal(0),
 		errText:    ui.NewSignal(""),
 		logLines:   ui.NewSignalFunc([]logLine(nil), slices.Equal[[]logLine]),
@@ -79,11 +101,17 @@ func newApp(st Settings, update func(Settings)) *app {
 // settings reads the settings the window shows, following them.
 func (a *app) settings() Settings {
 	st := Settings{
-		Mic:       a.selMic.Get(),
-		Volume:    int(math.Round(a.volume.Get())),
-		Lock:      a.lock.Get(),
-		Clarity:   a.clarity.Get(),
-		AutoLevel: a.autoLevel.Get(),
+		Mic:            a.selMic.Get(),
+		Volume:         int(math.Round(a.volume.Get())),
+		Lock:           a.lock.Get(),
+		Filter:         filterModes[a.filter.Get()],
+		NoiseReduction: int(math.Round(a.noiseRed.Get())),
+		RumbleCut:      a.rumble.Get(),
+		AutoLoudness:   a.autoLoud.Get(),
+		AutoLevel:      a.autoLevel.Get(),
+		Monitor:        a.monitor.Get(),
+		VoiceGate:      int(math.Round(a.voiceGate.Get())),
+		RoomSound:      int(math.Round(a.roomSound.Get())),
 	}
 	if st.Mic == a.mic {
 		st.MicCard = a.card
@@ -107,7 +135,7 @@ func (a *app) applyStatus(st Status) {
 	a.known.Set(true)
 	a.present.Set(st.Present)
 	a.sysVol.Set(st.Volume)
-	a.clearMic.Set(st.ClearMic)
+	a.filtered.Set(st.Filtered)
 	a.drops.Set(st.Drops)
 	a.errText.Set(st.Err)
 }
@@ -218,7 +246,7 @@ func (a *app) view() {
 			a.header()
 			a.micCard()
 			a.volumeCard()
-			a.clarityCard()
+			a.filterCard()
 			a.fixesCard()
 			a.discordCard()
 			a.logCard()
@@ -271,8 +299,8 @@ func (a *app) micCard() {
 			ui.Textf("peak %d dB", a.holdDB).Style(muted)
 		})
 		ui.Text(func() string {
-			if a.clearMic.Get() {
-				return "Showing what Discord hears: Clear Mic, after noise suppression. Talk normally; aim for peaks between −18 and −3 dB."
+			if a.filtered.Get() {
+				return "Showing what Discord hears, after the voice filter. Talk normally; aim for peaks between −18 and −3 dB."
 			}
 			return "Talk normally; aim for peaks between −18 and −3 dB."
 		}).Style(muted)
@@ -280,7 +308,7 @@ func (a *app) micCard() {
 }
 
 func (a *app) volumeCard() {
-	agc := func() bool { return a.clarity.Get() && a.autoLevel.Get() }
+	agc := func() bool { return filterModes[a.filter.Get()] == FilterWebRTC && a.autoLevel.Get() }
 	ui.Column().Style(card).Children(func() {
 		ui.Row().Style(row).Children(func() {
 			ui.Text("Volume").Style(heading, grow)
@@ -297,6 +325,9 @@ func (a *app) volumeCard() {
 				return "Auto level is on: WebRTC sets the volume as you speak."
 			}
 			msg := "100% is the mic's own gain. Above it is a software boost, which raises the hiss too: move closer first if you can."
+			if filterModes[a.filter.Get()] == FilterBuiltin && a.autoLoud.Get() {
+				msg = "Auto loudness is on: keep this near 100%. The filter adds gain after it removes the noise, so the noise doesn't get louder with you."
+			}
 			if v := a.sysVol.Get(); a.present.Get() && v != int(math.Round(a.volume.Get())) {
 				msg = fmt.Sprintf("The system has it at %d%%. ", v) + msg
 			}
@@ -313,21 +344,146 @@ func (a *app) volumeCard() {
 	})
 }
 
-func (a *app) clarityCard() {
-	ui.Column().Style(card).Children(func() {
-		ui.Row().Style(row).Children(func() {
-			ui.Column().Style(grow, s.Gap(2)).Children(func() {
-				ui.Text("Clear Mic").Style(heading)
-				ui.Text("Records through a virtual “Clear Mic” with WebRTC noise suppression and a filter for rumble and hum, and makes it the default input.").Style(muted)
-			})
-			ui.Switch(a.clarity, "").Label("Clear Mic")
+// filterModes are the filters in the order the segmented control shows.
+var filterModes = []string{FilterOff, FilterBuiltin, FilterRNNoise, FilterWebRTC}
+
+// settingRow is a setting's title and description beside its control.
+func settingRow(title, desc string, control func()) {
+	ui.Row().Style(row).Children(func() {
+		ui.Column().Style(grow, s.Gap(2)).Children(func() {
+			ui.Text(title).Style(s.FontWeight(s.Bold))
+			ui.Text(desc).Style(muted)
 		})
-		ui.Row().Style(row).Children(func() {
-			ui.Column().Style(grow, s.Gap(2)).Children(func() {
-				ui.Text("Auto level").Style(s.FontWeight(s.Bold))
-				ui.Text("Lets WebRTC raise and lower the mic's volume as you speak, instead of your fixed volume. It caps at 100%, so a quiet mic may stay quiet.").Style(muted)
+		control()
+	})
+}
+
+func reductionName(db float64) string {
+	switch {
+	case db < 1:
+		return "off"
+	case db < 13:
+		return fmt.Sprintf("gentle, −%.0f dB", db)
+	case db < 23:
+		return fmt.Sprintf("medium, −%.0f dB", db)
+	}
+	return fmt.Sprintf("strong, −%.0f dB", db)
+}
+
+func (a *app) filterCard() {
+	mode := func() string { return filterModes[a.filter.Get()] }
+	ui.Column().Style(card).Children(func() {
+		ui.Text("Voice filter").Style(heading)
+		ui.Segmented(a.filter, "Off", "Linux Mic", "RNNoise", "WebRTC").FillEqually().Label("Voice filter")
+		ui.Text(func() string {
+			switch mode() {
+			case FilterBuiltin:
+				return "Linux Mic's own filter: cuts rumble, turns steady background noise (fans, AC, hiss) down without carving up your voice, levels your loudness, and stops clipping. Apps record it as “Linux Mic Voice”."
+			case FilterRNNoise:
+				return "RNNoise, the neural noise remover inside NoiseTorch: it also removes noise that comes and goes, as keyboards, clicks, dogs and voices in the room. Like NoiseTorch it's a virtual microphone inside PipeWire, “Linux Mic (RNNoise)”, which keeps working when this app is closed."
+			case FilterWebRTC:
+				return "PipeWire's WebRTC suppressor, as in Chrome and Discord. It can make voices sound processed or “digital”. Apps record it as “Clear Mic”."
+			}
+			return "Apps record the microphone as it is."
+		}).Style(muted)
+
+		ui.Show(func() bool { return mode() == FilterBuiltin }, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Row().Style(row).Children(func() {
+					ui.Text("Noise reduction").Style(s.FontWeight(s.Bold), grow)
+					ui.Text(func() string { return reductionName(a.noiseRed.Get()) }).Style(muted)
+				})
+				ui.StepSlider(a.noiseRed, 0, 30, 1).Label("Noise reduction").Style(s.Width(s.Fill))
+				ui.Text("Turn it up until the background is quiet between words. Too far and soft sounds of your voice fade too.").Style(muted)
+				a.shapingSettings()
 			})
-			ui.Switch(a.autoLevel, "").Label("Auto level").Disabled(func() bool { return !a.clarity.Get() })
+		})
+		ui.Show(func() bool { return mode() == FilterRNNoise }, func() {
+			ui.Show(a.rnReady, a.rnnoiseSettings, a.rnnoiseInstall)
+		})
+		ui.Show(func() bool { return mode() == FilterWebRTC }, func() {
+			settingRow("Auto level", "Lets WebRTC raise and lower the mic's volume as you speak, instead of your fixed volume. It caps at 100%, so a quiet mic may stay quiet.",
+				func() { ui.Switch(a.autoLevel, "").Label("Auto level") })
+		})
+		ui.Divider()
+		settingRow("Hear yourself", "Plays what Discord hears to your output, so you can tune the filter by ear. Use headphones, or it will echo.",
+			func() { ui.Switch(a.monitor, "").Label("Hear yourself") })
+	})
+}
+
+// shapingSettings are the built-in filter's settings that apply with
+// RNNoise too.
+func (a *app) shapingSettings() {
+	settingRow("Rumble cut", "Removes everything under 100 Hz: fans, AC, desk bumps, handling noise. Voices have almost nothing there.",
+		func() { ui.Switch(a.rumble, "").Label("Rumble cut") })
+	settingRow("Auto loudness", "Brings your voice to a steady level, about −20 dBFS, while you talk, and holds still between words, so the noise isn't pumped up.",
+		func() { ui.Switch(a.autoLoud, "").Label("Auto loudness") })
+}
+
+func (a *app) rnnoiseSettings() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		ui.Row().Style(row).Children(func() {
+			ui.Text("Voice gate").Style(s.FontWeight(s.Bold), grow)
+			ui.Text(func() string {
+				if v := a.voiceGate.Get(); v >= 1 {
+					return fmt.Sprintf("%.0f%% sure it's a voice", v)
+				}
+				return "off"
+			}).Style(muted)
+		})
+		ui.StepSlider(a.voiceGate, 0, 95, 5).Label("Voice gate").Style(s.Width(s.Fill))
+		ui.Text("Silences everything RNNoise isn't this sure is a voice, as NoiseTorch's threshold does: total quiet between words. Too high and quiet words get cut; 50–85% suits most.").Style(muted)
+		ui.Row().Style(row).Children(func() {
+			ui.Text("Room sound").Style(s.FontWeight(s.Bold), grow)
+			ui.Text(func() string {
+				if v := a.roomSound.Get(); v >= 1 {
+					return fmt.Sprintf("%.0f%% unfiltered", v)
+				}
+				return "none"
+			}).Style(muted)
+		})
+		ui.StepSlider(a.roomSound, 0, 30, 1).Label("Room sound").Style(s.Width(s.Fill))
+		ui.Text("Mixes a little of the unfiltered sound back in. 3–10% makes your voice sound less processed, at the cost of some noise.").Style(muted)
+		ui.Text("RNNoise plugin " + rnnoise.Version + " by werman/noise-suppression-for-voice (GPL-3.0), with Xiph's RNNoise (BSD).").Style(muted)
+	})
+}
+
+func (a *app) rnnoiseInstall() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		if !rnnoise.Downloadable() {
+			ui.Text("RNNoise isn't installed, and its release has no plugin for this processor. Install your distribution's noise-suppression-for-voice package, then reopen Linux Mic.").Style(s.FontSize(13))
+			return
+		}
+		ui.Text("RNNoise isn't installed. Linux Mic can download the RNNoise plugin " + rnnoise.Version + " from werman/noise-suppression-for-voice on GitHub (a 14 MB release; 1.5 MB is kept), check it against its known SHA-256, and keep it in ~/.local/share/linux-mic. The plugin is GPL-3.0 software, kept separate from this app. Your distribution's noise-suppression-for-voice package works too.").Style(s.FontSize(13))
+		ui.Row().Style(row).Children(func() {
+			ui.PrimaryButton(func() string {
+				if p := a.rnProgress.Get(); p != "" {
+					return p
+				}
+				return "Download RNNoise"
+			}).Disabled(func() bool { return a.rnProgress.Get() != "" }).OnClick(func() {
+				c := ui.Current()
+				a.rnProgress.Set("Downloading…")
+				go func() {
+					_, err := rnnoise.Install(context.Background(), func(done, total int64) {
+						msg := fmt.Sprintf("Downloading… %.1f MB", float64(done)/1e6)
+						if total > 0 {
+							msg = fmt.Sprintf("Downloading… %d%%", done*100/total)
+						}
+						c.Post(func() { a.rnProgress.Set(msg) })
+					})
+					c.Post(func() {
+						a.rnProgress.Set("")
+						if err != nil {
+							c.Toast(err.Error())
+							return
+						}
+						a.rnReady.Set(true)
+						a.recheck()
+						c.Toast("RNNoise is installed")
+					})
+				}()
+			})
 		})
 	})
 }
@@ -391,9 +547,9 @@ func (a *app) discordCard() {
 		ui.Text("In Discord").Style(heading)
 		ui.Text("User Settings → Voice & Video:").Style(s.FontSize(13))
 		for _, tip := range []string{
-			"Input Device: Default, so it follows this app (Clear Mic when that is on).",
+			"Input Device: Default, or the filter's own microphone (“Linux Mic (RNNoise)”, “Linux Mic Voice” or “Clear Mic”). Not your USB mic itself: that skips every filter.",
 			"Turn off Automatic Gain Control: it turns your mic down over time, the usual cause of “too low”. The lock above undoes it too.",
-			"With Clear Mic on, set Noise Suppression to None or Standard, not Krisp on top: two suppressors chop words.",
+			"With a voice filter on, set Noise Suppression to None: Krisp or Standard on top of it is a second suppressor, and two chop words and sound robotic.",
 			"Input Sensitivity: turn off “Automatically determine” and set the threshold just above your background noise.",
 		} {
 			ui.Text("•  " + tip).Style(s.FontSize(13))
